@@ -22,7 +22,9 @@ import { RushProjectConfiguration } from '../api/RushProjectConfiguration';
 import type { RushConfigurationProject } from '../api/RushConfigurationProject';
 import { BaseProjectShrinkwrapFile } from './base/BaseProjectShrinkwrapFile';
 import { PnpmShrinkwrapFile } from './pnpm/PnpmShrinkwrapFile';
+import type { PnpmOptionsConfiguration } from './pnpm/PnpmOptionsConfiguration';
 import { Git } from './Git';
+import { DependencySpecifier, DependencySpecifierType } from './DependencySpecifier';
 import {
   type IInputsSnapshotProjectMetadata,
   type IInputsSnapshot,
@@ -177,6 +179,89 @@ export class ProjectChangeAnalyzer {
       },
       { concurrency: 10 }
     );
+
+    // Detect catalog version changes in pnpm-config.json and flag affected projects
+    if (rushConfiguration.isPnpm) {
+      const catalogSubspaces: Iterable<Subspace> = rushConfiguration.subspacesFeatureEnabled
+        ? rushConfiguration.subspaces
+        : [rushConfiguration.defaultSubspace];
+
+      await Async.forEachAsync(catalogSubspaces, async (subspace: Subspace) => {
+        const pnpmConfigFilePath: string = subspace.getPnpmConfigFilePath();
+        const relativePnpmConfigPath: string = Path.convertToSlashes(
+          path.relative(repoRoot, pnpmConfigFilePath)
+        );
+
+        const pnpmConfigStatus: IFileDiffStatus | undefined = changedFiles.get(relativePnpmConfigPath);
+        if (!pnpmConfigStatus) {
+          return;
+        }
+
+        // Load current catalogs from the subspace
+        const currentPnpmOptions: PnpmOptionsConfiguration | undefined = subspace.getPnpmOptions();
+        const currentCatalogs: Record<string, Record<string, string>> = currentPnpmOptions?.globalCatalogs ??
+        {};
+
+        // Load old pnpm-config.json from the target branch
+        let oldCatalogs: Record<string, Record<string, string>> = {};
+        try {
+          const oldPnpmConfigText: string = await this._git.getBlobContentAsync({
+            blobSpec: `${mergeCommit}:${relativePnpmConfigPath}`,
+            repositoryRoot: repoRoot
+          });
+          const oldPnpmConfig: { globalCatalogs?: Record<string, Record<string, string>> } =
+            JSON.parse(oldPnpmConfigText);
+          oldCatalogs = oldPnpmConfig.globalCatalogs ?? {};
+        } catch {
+          // If the file didn't exist on the target branch (newly added) or can't be parsed,
+          // treat as having no previous catalogs
+        }
+
+        // Compute which (catalogName, packageName) pairs changed
+        const changedCatalogEntries: Map<string, Set<string>> = new Map();
+        const allCatalogNames: Set<string> = new Set([
+          ...Object.keys(currentCatalogs),
+          ...Object.keys(oldCatalogs)
+        ]);
+
+        for (const catalogName of allCatalogNames) {
+          const currentVersions: Record<string, string> = currentCatalogs[catalogName] ?? {};
+          const oldVersions: Record<string, string> = oldCatalogs[catalogName] ?? {};
+
+          const allPackageNames: Set<string> = new Set([
+            ...Object.keys(currentVersions),
+            ...Object.keys(oldVersions)
+          ]);
+
+          for (const packageName of allPackageNames) {
+            if (currentVersions[packageName] !== oldVersions[packageName]) {
+              let changedPackages: Set<string> | undefined = changedCatalogEntries.get(catalogName);
+              if (!changedPackages) {
+                changedPackages = new Set();
+                changedCatalogEntries.set(catalogName, changedPackages);
+              }
+              changedPackages.add(packageName);
+            }
+          }
+        }
+
+        if (changedCatalogEntries.size === 0) {
+          return;
+        }
+
+        // Find projects in this subspace that reference changed catalog entries
+        const subspaceProjects: RushConfigurationProject[] = subspace.getProjects();
+        for (const project of subspaceProjects) {
+          if (changedProjects.has(project)) {
+            continue; // Already flagged
+          }
+
+          if (this._projectUsesCatalogEntry(project, changedCatalogEntries)) {
+            changedProjects.add(project);
+          }
+        }
+      });
+    }
 
     // External dependency changes are not allowed to be filtered, so add these after filtering
     if (includeExternalDependencies) {
@@ -490,6 +575,44 @@ export class ProjectChangeAnalyzer {
       ignoreMatcher.add(incrementalBuildIgnoredGlobs as string[]);
       return ignoreMatcher;
     }
+  }
+
+  /**
+   * Checks whether a project has any dependency using a `catalog:` specifier that references
+   * one of the changed catalog entries.
+   */
+  private _projectUsesCatalogEntry(
+    project: RushConfigurationProject,
+    changedCatalogEntries: Map<string, Set<string>>
+  ): boolean {
+    const { packageJson } = project;
+
+    for (const dependencySet of [
+      packageJson.dependencies,
+      packageJson.devDependencies,
+      packageJson.optionalDependencies
+    ]) {
+      if (!dependencySet) {
+        continue;
+      }
+
+      for (const [depName, versionSpec] of Object.entries(dependencySet)) {
+        const depSpecifier: DependencySpecifier = new DependencySpecifier(depName, versionSpec);
+        if (depSpecifier.specifierType !== DependencySpecifierType.Catalog) {
+          continue;
+        }
+
+        // For "catalog:", the versionSpecifier is "" (empty string), which maps to the "default" catalog.
+        // For "catalog:react18", the versionSpecifier is "react18".
+        const catalogName: string = depSpecifier.versionSpecifier || 'default';
+        const changedPackages: Set<string> | undefined = changedCatalogEntries.get(catalogName);
+        if (changedPackages?.has(depName)) {
+          return true;
+        }
+      }
+    }
+
+    return false;
   }
 }
 

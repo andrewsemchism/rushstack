@@ -583,6 +583,171 @@ describe(ProjectChangeAnalyzer.name, () => {
       });
       expect(changedProjects.has(rushConfiguration.getProjectByName('e')!)).toBe(true);
     });
+
+    it('detects projects affected by catalog version changes', async () => {
+      const rootDir: string = resolve(__dirname, 'repoWithCatalogs');
+      const rushConfiguration: RushConfiguration = RushConfiguration.loadFromConfigurationFile(
+        resolve(rootDir, 'rush.json')
+      );
+
+      // Mock pnpm-config.json as the only changed file (no project files changed)
+      mockGetRepoChanges.mockReturnValue(
+        new Map<string, IFileDiffStatus>([
+          [
+            'common/config/rush/pnpm-config.json',
+            {
+              mode: 'modified',
+              newhash: 'newhash-pnpm-config',
+              oldhash: 'oldhash-pnpm-config',
+              status: 'M'
+            }
+          ]
+        ])
+      );
+
+      // Mock the old pnpm-config.json with react at ^18.0.0 (changed to ^18.0.1 in the fixture)
+      mockGetBlobContentAsync.mockImplementation((opts: { blobSpec: string; repositoryRoot: string }) => {
+        if (opts.blobSpec.includes('common/config/rush/pnpm-config.json')) {
+          return Promise.resolve(
+            JSON.stringify({
+              useWorkspaces: true,
+              globalCatalogs: {
+                default: {
+                  react: '^18.0.0',
+                  lodash: '^4.17.21'
+                }
+              }
+            })
+          );
+        }
+        return Promise.resolve('');
+      });
+
+      const projectChangeAnalyzer: ProjectChangeAnalyzer = new ProjectChangeAnalyzer(rushConfiguration);
+      const terminalProvider: StringBufferTerminalProvider = new StringBufferTerminalProvider(true);
+      const terminal: Terminal = new Terminal(terminalProvider);
+
+      const changedProjects = await projectChangeAnalyzer.getChangedProjectsAsync({
+        enableFiltering: false,
+        includeExternalDependencies: false,
+        targetBranchName: 'main',
+        terminal
+      });
+
+      // Project 'a' uses "react": "catalog:" and react changed in the catalog => should be flagged
+      expect(changedProjects.has(rushConfiguration.getProjectByName('a')!)).toBe(true);
+      // Project 'b' uses "lodash": "catalog:" but lodash did NOT change => should NOT be flagged
+      expect(changedProjects.has(rushConfiguration.getProjectByName('b')!)).toBe(false);
+      // Project 'c' does not use catalogs => should NOT be flagged
+      expect(changedProjects.has(rushConfiguration.getProjectByName('c')!)).toBe(false);
+    });
+
+    it('does not flag projects when pnpm-config.json changed but catalogs did not', async () => {
+      const rootDir: string = resolve(__dirname, 'repoWithCatalogs');
+      const rushConfiguration: RushConfiguration = RushConfiguration.loadFromConfigurationFile(
+        resolve(rootDir, 'rush.json')
+      );
+
+      // Mock pnpm-config.json as the only changed file
+      mockGetRepoChanges.mockReturnValue(
+        new Map<string, IFileDiffStatus>([
+          [
+            'common/config/rush/pnpm-config.json',
+            {
+              mode: 'modified',
+              newhash: 'newhash-pnpm-config-2',
+              oldhash: 'oldhash-pnpm-config-2',
+              status: 'M'
+            }
+          ]
+        ])
+      );
+
+      // Mock the old pnpm-config.json with identical catalogs (some other field changed)
+      mockGetBlobContentAsync.mockImplementation((opts: { blobSpec: string; repositoryRoot: string }) => {
+        if (opts.blobSpec.includes('common/config/rush/pnpm-config.json')) {
+          return Promise.resolve(
+            JSON.stringify({
+              useWorkspaces: true,
+              globalCatalogs: {
+                default: {
+                  react: '^18.0.1',
+                  lodash: '^4.17.21'
+                }
+              }
+            })
+          );
+        }
+        return Promise.resolve('');
+      });
+
+      const projectChangeAnalyzer: ProjectChangeAnalyzer = new ProjectChangeAnalyzer(rushConfiguration);
+      const terminalProvider: StringBufferTerminalProvider = new StringBufferTerminalProvider(true);
+      const terminal: Terminal = new Terminal(terminalProvider);
+
+      const changedProjects = await projectChangeAnalyzer.getChangedProjectsAsync({
+        enableFiltering: false,
+        includeExternalDependencies: false,
+        targetBranchName: 'main',
+        terminal
+      });
+
+      // No catalog entries changed, so no projects should be flagged
+      expect(changedProjects.has(rushConfiguration.getProjectByName('a')!)).toBe(false);
+      expect(changedProjects.has(rushConfiguration.getProjectByName('b')!)).toBe(false);
+      expect(changedProjects.has(rushConfiguration.getProjectByName('c')!)).toBe(false);
+    });
+
+    it('detects all affected projects when a new catalog entry is added', async () => {
+      const rootDir: string = resolve(__dirname, 'repoWithCatalogs');
+      const rushConfiguration: RushConfiguration = RushConfiguration.loadFromConfigurationFile(
+        resolve(rootDir, 'rush.json')
+      );
+
+      // Mock pnpm-config.json as the only changed file
+      mockGetRepoChanges.mockReturnValue(
+        new Map<string, IFileDiffStatus>([
+          [
+            'common/config/rush/pnpm-config.json',
+            {
+              mode: 'modified',
+              newhash: 'newhash-pnpm-config-3',
+              oldhash: 'oldhash-pnpm-config-3',
+              status: 'M'
+            }
+          ]
+        ])
+      );
+
+      // Mock the old pnpm-config.json with NO catalogs (catalogs were just added)
+      mockGetBlobContentAsync.mockImplementation((opts: { blobSpec: string; repositoryRoot: string }) => {
+        if (opts.blobSpec.includes('common/config/rush/pnpm-config.json')) {
+          return Promise.resolve(
+            JSON.stringify({
+              useWorkspaces: true
+            })
+          );
+        }
+        return Promise.resolve('');
+      });
+
+      const projectChangeAnalyzer: ProjectChangeAnalyzer = new ProjectChangeAnalyzer(rushConfiguration);
+      const terminalProvider: StringBufferTerminalProvider = new StringBufferTerminalProvider(true);
+      const terminal: Terminal = new Terminal(terminalProvider);
+
+      const changedProjects = await projectChangeAnalyzer.getChangedProjectsAsync({
+        enableFiltering: false,
+        includeExternalDependencies: false,
+        targetBranchName: 'main',
+        terminal
+      });
+
+      // Both react and lodash are new catalog entries => both a and b should be flagged
+      expect(changedProjects.has(rushConfiguration.getProjectByName('a')!)).toBe(true);
+      expect(changedProjects.has(rushConfiguration.getProjectByName('b')!)).toBe(true);
+      // Project 'c' does not use catalogs => should NOT be flagged
+      expect(changedProjects.has(rushConfiguration.getProjectByName('c')!)).toBe(false);
+    });
   });
 
   describe('isPackageJsonVersionOnlyChange', () => {
